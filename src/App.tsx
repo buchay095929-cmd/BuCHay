@@ -7,7 +7,7 @@ import { translate } from "./lib/i18n";
 import type { Language, MessageKey } from "./lib/i18n";
 import { isSupabaseConfigured, supabase } from "./lib/supabase";
 
-type View = "overview" | "pos" | "products" | "inventory" | "sales" | "customers" | "settings";
+type View = "overview" | "pos" | "products" | "inventory" | "sales" | "customers" | "employees" | "purchasing" | "finance" | "settings";
 type PaymentMethod = "cash" | "card" | "mobile_money" | "credit";
 interface Product {
   id: string;
@@ -84,6 +84,8 @@ interface RefundLine {
   remaining_quantity: number;
   refund_quantity: string;
 }
+interface Role { id: string; name: string; description: string }
+interface Employee { id: string; full_name: string; active: boolean; role_id: string | null; store_id: string | null }
 
 const emptyProduct: ProductForm = {
   name: "", sku: "", barcode: "", cost_price: "0", retail_price: "0",
@@ -126,10 +128,13 @@ function App() {
   const [customerForm, setCustomerForm] = useState<CustomerForm | null>(null);
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
   const [customerSales, setCustomerSales] = useState<SaleSummary[]>([]);
+  const [employees, setEmployees] = useState<Employee[]>([]);
+  const [roles, setRoles] = useState<Role[]>([]);
+  const [employeeForm, setEmployeeForm] = useState<{ userId: string; name: string; roleId: string } | null>(null);
   const [refundTarget, setRefundTarget] = useState<SaleSummary | null>(null);
   const [refundLines, setRefundLines] = useState<RefundLine[]>([]);
   const [refundReason, setRefundReason] = useState("");
-  const [refundMethod, setRefundMethod] = useState<"cash" | "card" | "mobile_money">("cash");
+  const [refundMethod, setRefundMethod] = useState<"cash" | "card" | "mobile_money" | "credit">("cash");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [queuedCount, setQueuedCount] = useState(0);
@@ -139,6 +144,7 @@ function App() {
 
   useEffect(() => {
     window.localStorage.setItem("buchay-language", language);
+    document.documentElement.lang = language === "my" ? "my" : language === "zh" ? "zh-CN" : "en";
   }, [language]);
 
   useEffect(() => {
@@ -196,7 +202,7 @@ function App() {
       const nextProfile = profileRow as Profile;
       setProfile(nextProfile);
       if (nextProfile.store_id) {
-        const [storeResult, productsResult, inventoryResult, salesResult, customerResult, taxResult, permissionResult] =
+        const [storeResult, productsResult, inventoryResult, salesResult, customerResult, taxResult, permissionResult, employeeResult, roleResult] =
           await Promise.all([
             supabase.from("stores").select("name").eq("id", nextProfile.store_id).maybeSingle(),
             supabase.from("products").select("*").eq("store_id", nextProfile.store_id).eq("active", true).order("name"),
@@ -206,7 +212,9 @@ function App() {
             supabase.from("tax_settings").select("tax_rate").eq("store_id", nextProfile.store_id).maybeSingle(),
             nextProfile.role_id
               ? supabase.from("role_permissions").select("permissions(code)").eq("role_id", nextProfile.role_id)
-              : Promise.resolve({ data: [], error: null })
+              : Promise.resolve({ data: [], error: null }),
+            supabase.from("users").select("id, full_name, active, role_id, store_id").eq("store_id", nextProfile.store_id).order("full_name"),
+            supabase.from("roles").select("id, name, description").order("name")
           ]);
 
         if (storeResult.error) throw storeResult.error;
@@ -216,6 +224,8 @@ function App() {
         if (customerResult.error && customerResult.error.code !== "42501") throw customerResult.error;
         if (taxResult.error && taxResult.error.code !== "42501") throw taxResult.error;
         if (permissionResult.error) throw permissionResult.error;
+        if (employeeResult.error && employeeResult.error.code !== "42501") throw employeeResult.error;
+        if (roleResult.error) throw roleResult.error;
 
         const quantities = new Map((inventoryResult.data ?? []).map((row: { product_id: string; quantity: number; reorder_level: number }) => [
           row.product_id, { quantity: Number(row.quantity), reorder_level: Number(row.reorder_level) }
@@ -238,6 +248,8 @@ function App() {
           else if (value) nextPermissions.add(value.code);
         }
         setPermissions(nextPermissions);
+        setEmployees((employeeResult.data ?? []) as Employee[]);
+        setRoles((roleResult.data ?? []).filter((role: Role) => role.name !== "owner") as Role[]);
         await cacheWorkspace({
           profile: nextProfile,
           storeName: storeResult.data?.name ?? "",
@@ -544,6 +556,32 @@ function App() {
     }
   }
 
+  async function saveEmployee(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !permissions.has("users.manage") || !employeeForm) {
+      setError(t("permission"));
+      return;
+    }
+    const form = new FormData(event.currentTarget);
+    const userId = String(form.get("user_id") ?? "").trim();
+    const fullName = String(form.get("full_name") ?? "").trim();
+    const roleId = String(form.get("role_id") ?? "");
+    setBusy(true);
+    setError("");
+    const { error: employeeError } = await supabase.rpc("assign_employee", {
+      p_user_id: userId,
+      p_full_name: fullName,
+      p_role_id: roleId
+    });
+    if (employeeError) setError(employeeError.message);
+    else {
+      setEmployeeForm(null);
+      setMessage(t("save"));
+      await loadWorkspace();
+    }
+    setBusy(false);
+  }
+
   async function showCustomerHistory(customer: Customer) {
     if (!supabase) return;
     setSelectedCustomer(customer);
@@ -711,6 +749,7 @@ function App() {
           <NavButton active={view === "inventory"} onClick={() => setView("inventory")} label={t("inventory")} icon="▤" />
           <NavButton active={view === "sales"} onClick={() => setView("sales")} label={t("sales")} icon="↗" />
           <NavButton active={view === "customers"} onClick={() => setView("customers")} label={t("customers")} icon="♙" />
+          <NavButton active={view === "employees"} onClick={() => setView("employees")} label={t("employees")} icon="♟" />
           <NavButton active={view === "settings"} onClick={() => setView("settings")} label={t("settings")} icon="⚙" />
         </nav>
         <div className="sidebar-bottom">
@@ -924,6 +963,21 @@ function App() {
           </section>
         )}
 
+        {view === "employees" && (
+          <section className="surface">
+            <div className="panel-heading">
+              <div><h2>{t("employees")}</h2><p className="muted">{employees.length}</p></div>
+              {permissions.has("users.manage") && <button className="primary" onClick={() => setEmployeeForm({ userId: "", name: "", roleId: roles[0]?.id ?? "" })}>{t("addEmployee")}</button>}
+            </div>
+            <div className="table-scroll"><table><thead><tr><th>{t("fullName")}</th><th>{t("tier")}</th><th>{t("active")}</th></tr></thead>
+              <tbody>{employees.map((employee) => {
+                const role = roles.find((item) => item.id === employee.role_id);
+                return <tr key={employee.id}><td><strong>{employee.full_name || employee.id}</strong><small className="table-date">{employee.id}</small></td><td>{role?.name ?? "—"}</td><td>{employee.active ? t("active") : "—"}</td></tr>;
+              })}</tbody>
+            </table></div>
+          </section>
+        )}
+
         {view === "settings" && (
           <section className="surface settings-card">
             <div className="panel-heading"><div><h2>{t("settings")}</h2><p className="muted">{storeName}</p></div></div>
@@ -987,6 +1041,24 @@ function App() {
         </div>
       )}
 
+      {employeeForm && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setEmployeeForm(null);
+        }}>
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="employee-dialog-title">
+            <div className="panel-heading"><h2 id="employee-dialog-title">{t("addEmployee")}</h2><button className="icon-button" onClick={() => setEmployeeForm(null)}>×</button></div>
+            <form onSubmit={(event) => void saveEmployee(event)} className="form-stack">
+              <label>{t("userId")}<input name="user_id" defaultValue={employeeForm.userId} required /></label>
+              <label>{t("fullName")}<input name="full_name" defaultValue={employeeForm.name} required /></label>
+              <label>{t("role")}<select name="role_id" defaultValue={employeeForm.roleId}>
+                {roles.filter((role) => role.name !== "owner").map((role) => <option key={role.id} value={role.id}>{role.name}</option>)}
+              </select></label>
+              <div className="modal-actions"><button type="button" className="secondary" onClick={() => setEmployeeForm(null)}>{t("cancel")}</button><button className="primary" disabled={busy}>{busy ? t("working") : t("save")}</button></div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {refundTarget && (
         <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
           if (event.target === event.currentTarget) setRefundTarget(null);
@@ -1003,7 +1075,7 @@ function App() {
               </table></div>
               <label>{t("refundReason")}<input value={refundReason} onChange={(event) => setRefundReason(event.target.value)} required /></label>
               <label>{t("refundMethod")}<select value={refundMethod} onChange={(event) => setRefundMethod(event.target.value as typeof refundMethod)}>
-                <option value="cash">{t("cash")}</option><option value="card">{t("card")}</option><option value="mobile_money">{t("mobileMoney")}</option>
+                <option value="cash">{t("cash")}</option><option value="card">{t("card")}</option><option value="mobile_money">{t("mobileMoney")}</option><option value="credit">{t("credit")}</option>
               </select></label>
               <div className="modal-actions"><button type="button" className="secondary" onClick={() => setRefundTarget(null)}>{t("cancel")}</button><button className="primary" disabled={busy}>{busy ? t("working") : t("refund")}</button></div>
             </form>

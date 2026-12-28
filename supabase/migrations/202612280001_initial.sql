@@ -205,7 +205,7 @@ create table public.refunds (
   discount_amount numeric(14,2) not null default 0 check (discount_amount >= 0),
   tax_amount numeric(14,2) not null default 0 check (tax_amount >= 0),
   amount numeric(14,2) not null check (amount > 0),
-  payment_method text not null default 'cash' check (payment_method in ('cash','card','mobile_money')),
+  payment_method text not null default 'cash' check (payment_method in ('cash','card','mobile_money','credit')),
   reason text not null,
   created_at timestamptz not null default now(),
   unique (store_id, refund_number)
@@ -446,6 +446,7 @@ declare
   v_paid numeric(14,2) := 0;
   v_cash_paid numeric(14,2) := 0;
   v_credit numeric(14,2) := 0;
+  v_outstanding numeric(14,2) := 0;
   v_change numeric(14,2) := 0;
   v_discount numeric(14,2) := coalesce(p_discount_amount, 0);
   v_line jsonb;
@@ -535,7 +536,8 @@ begin
   if v_paid + v_credit < v_total and not (p_customer_id is not null and public.has_permission('customers.credit')) then
     raise exception 'Payment total is less than sale total';
   end if;
-  if p_customer_id is not null and v_paid < v_total then
+  v_outstanding := greatest(v_total - v_paid - v_credit, 0);
+  if p_customer_id is not null and v_total - v_paid > 0 then
     select c.credit_limit, c.balance into v_credit_limit, v_customer_balance
       from public.customers c where c.id = p_customer_id and c.store_id = v_store for update;
     if v_customer_balance + (v_total - v_paid) > v_credit_limit then raise exception 'Customer credit limit would be exceeded'; end if;
@@ -585,8 +587,9 @@ begin
     values (v_sale_id, v_payment->>'method', v_payment_amount, v_currency, v_payment->>'reference');
   end loop;
 
-  if p_customer_id is not null and v_paid < v_total then
-    update public.customers set balance = balance + (v_total - v_paid) where id = p_customer_id and store_id = v_store;
+  if p_customer_id is not null and v_total - v_paid > 0 then
+    update public.customers set balance = balance + (v_total - v_paid)
+      where id = p_customer_id and store_id = v_store;
   end if;
   return jsonb_build_object('sale_id', v_sale_id, 'transaction_no', v_transaction_no,
     'subtotal', v_subtotal, 'discount', v_discount, 'tax', v_tax, 'total', v_total, 'change', v_change, 'duplicate', false);
@@ -651,12 +654,15 @@ declare
   v_line_amount numeric(14,2);
   v_line_discount numeric(14,2);
   v_line_tax numeric(14,2);
+  v_original_credit numeric(14,2) := 0;
+  v_refund_credit numeric(14,2) := 0;
+  v_customer_debt numeric(14,2) := 0;
 begin
   if v_store is null or not public.has_permission('sales.refund') then raise exception 'Not authorized to refund sales'; end if;
   if jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 or length(trim(coalesce(p_reason,''))) = 0 then
     raise exception 'Refund items and a reason are required';
   end if;
-  if p_payment_method not in ('cash','card','mobile_money') then raise exception 'Invalid refund payment method'; end if;
+  if p_payment_method not in ('cash','card','mobile_money','credit') then raise exception 'Invalid refund payment method'; end if;
   if exists (
     select 1 from jsonb_array_elements(p_items) as line(value)
     group by line.value->>'sale_item_id' having count(*) > 1
@@ -717,8 +723,23 @@ begin
       ) then 'refunded'
       else 'partially_refunded' end
     where s.id = p_sale_id;
-  update public.customers c set balance = greatest(c.balance - v_total, 0)
-    where c.id = v_sale.customer_id and c.store_id = v_store;
+  if v_sale.customer_id is not null then
+    select coalesce(sum(p.amount),0) into v_original_credit
+      from public.payments p where p.sale_id = v_sale.id and p.method <> 'credit';
+    v_customer_debt := greatest(v_sale.total - v_original_credit, 0);
+    if p_payment_method='credit' and v_customer_debt<=0 then
+      raise exception 'Credit refund is only valid for a sale with customer debt';
+    end if;
+    if v_customer_debt > 0 then
+      v_refund_credit := least(v_customer_debt,
+        round(v_total * (v_customer_debt / greatest(v_sale.total,0.01)), 2));
+      if p_payment_method <> 'credit' then
+        raise exception 'Refunds for customer credit must be applied to customer credit';
+      end if;
+      update public.customers c set balance = greatest(c.balance - v_refund_credit, 0)
+        where c.id = v_sale.customer_id and c.store_id = v_store;
+    end if;
+  end if;
   return jsonb_build_object('refund_id', v_refund_id, 'refund_number', v_refund_number, 'amount', v_total);
 end
 $$;
@@ -803,6 +824,334 @@ begin
 end
 $$;
 
+create or replace function public.assign_employee(
+  p_user_id uuid,
+  p_full_name text,
+  p_role_id uuid
+)
+returns uuid
+language plpgsql security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_store uuid := public.current_store_id();
+  v_role_name text;
+begin
+  if v_store is null or not public.has_permission('users.manage') then
+    raise exception 'Not authorized to manage employees';
+  end if;
+  if p_user_id is null or length(trim(coalesce(p_full_name,''))) = 0 or p_role_id is null then
+    raise exception 'Employee ID, name and role are required';
+  end if;
+  if not exists (select 1 from auth.users where id = p_user_id) then
+    raise exception 'Auth user does not exist';
+  end if;
+  if exists (
+    select 1 from public.users
+    where id=p_user_id and store_id is distinct from v_store
+  ) then raise exception 'Existing employee belongs to another store'; end if;
+  select r.name into v_role_name from public.roles r where r.id = p_role_id;
+  if v_role_name is null then raise exception 'Role is unavailable'; end if;
+  if v_role_name = 'owner' or exists (
+    select 1
+    from public.role_permissions rp
+    join public.permissions p on p.id = rp.permission_id
+    where rp.role_id = p_role_id
+      and p.code in ('stores.manage','users.manage')
+  ) then raise exception 'This role cannot be assigned through the employee screen'; end if;
+  insert into public.users(id, role_id, store_id, full_name, active)
+  values (p_user_id, p_role_id, v_store, trim(p_full_name), true)
+  on conflict (id) do update
+    set role_id = excluded.role_id,
+        store_id = excluded.store_id,
+        full_name = excluded.full_name,
+        active = true;
+  return p_user_id;
+end
+$$;
+
+create or replace function public.validate_purchase_order_item()
+returns trigger
+language plpgsql security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_store uuid;
+  v_supplier_store uuid;
+  v_product_store uuid;
+begin
+  select po.store_id, s.store_id into v_store, v_supplier_store
+    from public.purchase_orders po
+    join public.suppliers s on s.id = po.supplier_id
+    where po.id = new.purchase_order_id;
+  if v_store is null then raise exception 'Purchase order is unavailable'; end if;
+  if v_supplier_store is distinct from v_store then
+    raise exception 'Supplier does not belong to the purchase order store';
+  end if;
+  select p.store_id into v_product_store from public.products p where p.id = new.product_id;
+  if v_product_store is distinct from v_store then
+    raise exception 'Product does not belong to the purchase order store';
+  end if;
+  return new;
+end
+$$;
+
+create trigger validate_purchase_order_items
+  before insert or update on public.purchase_order_items
+  for each row execute function public.validate_purchase_order_item();
+
+create or replace function public.validate_purchase_order()
+returns trigger
+language plpgsql security definer
+set search_path = public, pg_temp
+as $$
+begin
+  if not exists (
+    select 1 from public.suppliers s
+    where s.id=new.supplier_id and s.store_id=new.store_id
+  ) then raise exception 'Supplier does not belong to the purchase order store'; end if;
+  if not exists (
+    select 1 from public.users u
+    where u.id=new.created_by and u.store_id=new.store_id and u.active
+  ) then raise exception 'Creator does not belong to the purchase order store'; end if;
+  return new;
+end
+$$;
+
+create trigger validate_purchase_orders
+  before insert or update on public.purchase_orders
+  for each row execute function public.validate_purchase_order();
+
+create or replace function public.open_cash_session(p_opening_amount numeric)
+returns uuid
+language plpgsql security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_store uuid := public.current_store_id();
+  v_session uuid;
+begin
+  if v_store is null or not public.has_permission('cash.manage') then raise exception 'Not authorized to manage cash'; end if;
+  if p_opening_amount is null or p_opening_amount < 0 then raise exception 'Opening amount must not be negative'; end if;
+  insert into public.cash_sessions(store_id, user_id, opening_amount)
+  values (v_store, auth.uid(), p_opening_amount)
+  on conflict do nothing
+  returning id into v_session;
+  if v_session is null then raise exception 'This employee already has an open cash session'; end if;
+  return v_session;
+end
+$$;
+
+create or replace function public.close_cash_session(p_closing_amount numeric)
+returns jsonb
+language plpgsql security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_store uuid := public.current_store_id();
+  v_session public.cash_sessions%rowtype;
+  v_cash_sales numeric(14,2) := 0;
+  v_cash_refunds numeric(14,2) := 0;
+  v_expenses numeric(14,2) := 0;
+  v_expected numeric(14,2);
+begin
+  if v_store is null or not public.has_permission('cash.manage') then raise exception 'Not authorized to manage cash'; end if;
+  if p_closing_amount is null or p_closing_amount < 0 then raise exception 'Closing amount must not be negative'; end if;
+  select * into v_session
+    from public.cash_sessions
+    where store_id = v_store and user_id = auth.uid() and closed_at is null
+    for update;
+  if not found then raise exception 'No open cash session'; end if;
+  select coalesce(sum(pay.amount),0) into v_cash_sales
+    from public.payments pay
+    join public.sales s on s.id = pay.sale_id
+    where s.store_id = v_store and s.user_id=v_session.user_id
+      and pay.method = 'cash' and s.created_at >= v_session.opened_at;
+  select coalesce(sum(r.amount),0) into v_cash_refunds
+    from public.refunds r
+    where r.store_id = v_store and r.user_id=v_session.user_id
+      and r.payment_method = 'cash' and r.created_at >= v_session.opened_at;
+  select coalesce(sum(e.amount),0) into v_expenses
+    from public.expenses e
+    where e.store_id = v_store and e.user_id=v_session.user_id
+      and e.created_at >= v_session.opened_at;
+  v_expected := v_session.opening_amount + v_cash_sales - v_cash_refunds - v_expenses;
+  update public.cash_sessions
+    set closing_amount = p_closing_amount,
+        expected_amount = v_expected,
+        difference = p_closing_amount - v_expected,
+        closed_at = now()
+    where id = v_session.id;
+  return jsonb_build_object('opening',v_session.opening_amount,'cash_sales',v_cash_sales,
+    'cash_refunds',v_cash_refunds,'expenses',v_expenses,'expected',v_expected,
+    'closing',p_closing_amount,'difference',p_closing_amount-v_expected);
+end
+$$;
+
+create or replace function public.receive_purchase_order(p_purchase_order_id uuid, p_receipts jsonb)
+returns jsonb
+language plpgsql security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_store uuid := public.current_store_id();
+  v_po public.purchase_orders%rowtype;
+  v_receipt jsonb;
+  v_item public.purchase_order_items%rowtype;
+  v_quantity numeric(14,3);
+  v_received_total numeric(14,3) := 0;
+  v_received_cost numeric(14,2) := 0;
+begin
+  if v_store is null or not public.has_permission('purchasing.manage') then raise exception 'Not authorized to receive purchases'; end if;
+  if jsonb_typeof(p_receipts) is distinct from 'array' or jsonb_array_length(p_receipts)=0 then
+    raise exception 'At least one received item is required';
+  end if;
+  select * into v_po from public.purchase_orders where id=p_purchase_order_id and store_id=v_store for update;
+  if not found then raise exception 'Purchase order is unavailable'; end if;
+  if v_po.status not in ('ordered','partially_received') then
+    raise exception 'Purchase order must be ordered before receiving';
+  end if;
+  for v_receipt in select value from jsonb_array_elements(p_receipts) loop
+    select * into v_item from public.purchase_order_items
+      where id=(v_receipt->>'purchase_order_item_id')::uuid
+        and purchase_order_id=p_purchase_order_id
+      for update;
+    if not found then raise exception 'Purchase order item is invalid'; end if;
+    v_quantity := (v_receipt->>'quantity')::numeric;
+    if v_quantity is null or v_quantity<=0 or v_item.quantity_received+v_quantity>v_item.quantity_ordered then
+      raise exception 'Received quantity exceeds the ordered quantity';
+    end if;
+    update public.purchase_order_items set quantity_received=quantity_received+v_quantity where id=v_item.id;
+    insert into public.inventory(store_id,product_id,quantity,reorder_level)
+      values(v_store,v_item.product_id,v_quantity,0)
+      on conflict(store_id,product_id) do update
+        set quantity=public.inventory.quantity+excluded.quantity,updated_at=now();
+    insert into public.stock_movements(store_id,product_id,user_id,movement_type,quantity_delta,
+      batch_number,expires_on,reference_type,reference_id,note)
+    values(v_store,v_item.product_id,auth.uid(),'purchase',v_quantity,
+      nullif(trim(coalesce(v_receipt->>'batch_number','')), ''),
+      nullif(v_receipt->>'expires_on','')::date,
+      'purchase_order',p_purchase_order_id,coalesce(v_receipt->>'note',''));
+    v_received_total := v_received_total+v_quantity;
+    v_received_cost := v_received_cost+round(v_item.unit_cost*v_quantity,2);
+  end loop;
+  if exists (
+    select 1 from public.purchase_order_items where purchase_order_id=p_purchase_order_id and quantity_received<quantity_ordered
+  ) then
+    update public.purchase_orders set status='partially_received' where id=p_purchase_order_id;
+  else
+    update public.purchase_orders set status='received' where id=p_purchase_order_id;
+  end if;
+  update public.suppliers set balance=balance+v_received_cost where id=v_po.supplier_id and store_id=v_store;
+  return jsonb_build_object('purchase_order_id',p_purchase_order_id,'received_quantity',v_received_total);
+end
+$$;
+
+create or replace function public.pay_supplier(
+  p_supplier_id uuid,
+  p_purchase_order_id uuid,
+  p_amount numeric,
+  p_method text,
+  p_reference text default null
+)
+returns uuid
+language plpgsql security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_store uuid := public.current_store_id();
+  v_supplier public.suppliers%rowtype;
+  v_payment_id uuid;
+begin
+  if v_store is null or not public.has_permission('purchasing.manage') then raise exception 'Not authorized to manage purchasing'; end if;
+  if p_amount is null or p_amount<=0 then raise exception 'Payment amount must be positive'; end if;
+  if p_method not in ('cash','card','mobile_money','bank_transfer') then raise exception 'Invalid payment method'; end if;
+  select * into v_supplier from public.suppliers where id=p_supplier_id and store_id=v_store for update;
+  if not found then raise exception 'Supplier is unavailable'; end if;
+  if p_purchase_order_id is not null and not exists (
+    select 1 from public.purchase_orders where id=p_purchase_order_id and store_id=v_store and supplier_id=p_supplier_id
+  ) then raise exception 'Purchase order does not belong to this supplier'; end if;
+  if p_amount>v_supplier.balance then raise exception 'Payment exceeds supplier outstanding balance'; end if;
+  insert into public.supplier_payments(store_id,supplier_id,purchase_order_id,user_id,amount,method,reference)
+  values(v_store,p_supplier_id,p_purchase_order_id,auth.uid(),p_amount,p_method,p_reference)
+  returning id into v_payment_id;
+  update public.suppliers set balance=balance-p_amount where id=p_supplier_id;
+  return v_payment_id;
+end
+$$;
+
+create or replace function public.create_stock_transfer(p_to_store_id uuid, p_items jsonb)
+returns uuid
+language plpgsql security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_from uuid := public.current_store_id();
+  v_transfer uuid := gen_random_uuid();
+  v_item jsonb;
+  v_product public.products%rowtype;
+  v_quantity numeric(14,3);
+begin
+  if v_from is null or not public.has_permission('inventory.manage') then raise exception 'Not authorized to transfer inventory'; end if;
+  if p_to_store_id is null or p_to_store_id=v_from then raise exception 'Destination store must be different'; end if;
+  if not exists (select 1 from public.stores where id=p_to_store_id and active) then raise exception 'Destination store is unavailable'; end if;
+  if jsonb_typeof(p_items) is distinct from 'array' or jsonb_array_length(p_items)=0 then raise exception 'Transfer items are required'; end if;
+  insert into public.stock_transfers(id,from_store_id,to_store_id,created_by,status)
+  values(v_transfer,v_from,p_to_store_id,auth.uid(),'in_transit');
+  for v_item in select value from jsonb_array_elements(p_items) loop
+    v_quantity := (v_item->>'quantity')::numeric;
+    if v_quantity is null or v_quantity<=0 then raise exception 'Transfer quantity must be positive'; end if;
+    select p.* into v_product from public.products p where p.id=(v_item->>'product_id')::uuid and p.store_id=v_from;
+    if not found then raise exception 'Product is unavailable at the source store'; end if;
+    update public.inventory set quantity=quantity-v_quantity,updated_at=now()
+      where store_id=v_from and product_id=v_product.id and quantity>=v_quantity;
+    if not found then raise exception 'Insufficient stock for %',v_product.name; end if;
+    insert into public.stock_transfer_items(transfer_id,product_id,quantity)
+    values(v_transfer,v_product.id,v_quantity);
+    insert into public.stock_movements(store_id,product_id,user_id,movement_type,quantity_delta,
+      reference_type,reference_id,note)
+    values(v_from,v_product.id,auth.uid(),'transfer_out',-v_quantity,'stock_transfer',v_transfer,
+      'Inter-store transfer to destination');
+  end loop;
+  return v_transfer;
+end
+$$;
+
+create or replace function public.receive_stock_transfer(p_transfer_id uuid)
+returns jsonb
+language plpgsql security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_store uuid := public.current_store_id();
+  v_transfer public.stock_transfers%rowtype;
+  v_item public.stock_transfer_items%rowtype;
+  v_dest_product public.products%rowtype;
+  v_source_product public.products%rowtype;
+begin
+  if v_store is null or not public.has_permission('inventory.manage') then raise exception 'Not authorized to receive inventory'; end if;
+  select * into v_transfer from public.stock_transfers where id=p_transfer_id and to_store_id=v_store and status='in_transit' for update;
+  if not found then raise exception 'Transfer is unavailable for this store'; end if;
+  for v_item in select * from public.stock_transfer_items where transfer_id=p_transfer_id loop
+    select * into v_source_product from public.products where id=v_item.product_id;
+    select * into v_dest_product
+      from public.products
+      where store_id=v_store and sku=v_source_product.sku and active;
+    if not found then raise exception 'Destination store has no matching product SKU %', v_source_product.sku; end if;
+    insert into public.inventory(store_id,product_id,quantity,reorder_level)
+      values(v_store,v_dest_product.id,v_item.quantity,0)
+      on conflict(store_id,product_id) do update
+        set quantity=public.inventory.quantity+excluded.quantity,updated_at=now();
+    insert into public.stock_movements(store_id,product_id,user_id,movement_type,quantity_delta,
+      reference_type,reference_id,note)
+    values(v_store,v_dest_product.id,auth.uid(),'transfer_in',v_item.quantity,'stock_transfer',p_transfer_id,
+      'Inter-store transfer received');
+  end loop;
+  update public.stock_transfers set status='received' where id=p_transfer_id;
+  return jsonb_build_object('transfer_id',p_transfer_id,'status','received');
+end
+$$;
+
 insert into public.roles(name, description) values
   ('owner','Full access'),
   ('manager','Store operations and reporting'),
@@ -824,6 +1173,7 @@ insert into public.permissions(code, description) values
   ('customers.credit','Charge customer credit'),
   ('finance.read','View finance reports'),
   ('finance.manage','Manage expenses and cash'),
+  ('cash.manage','Open and close cash sessions'),
   ('users.manage','Manage users and roles'),
   ('stores.manage','Manage stores'),
   ('reports.read','View reports'),
@@ -837,7 +1187,7 @@ on conflict do nothing;
 insert into public.role_permissions(role_id, permission_id)
 select r.id, p.id from public.roles r join public.permissions p on p.code in
   ('sales.create','sales.discount','sales.refund','products.read','products.manage','inventory.read','inventory.manage',
-   'purchasing.manage','customers.read','customers.manage','customers.credit','finance.read','finance.manage','reports.read')
+   'purchasing.manage','customers.read','customers.manage','customers.credit','finance.read','finance.manage','cash.manage','reports.read')
 where r.name = 'manager'
 on conflict do nothing;
 
@@ -886,17 +1236,21 @@ create policy "permissions readable" on public.permissions for select to authent
 create policy "role permissions readable" on public.role_permissions for select to authenticated using (true);
 create policy "users read own or authorized" on public.users for select to authenticated
   using (id = auth.uid() or (store_id = public.current_store_id() and public.has_permission('users.manage')));
-create policy "users update by managers" on public.users for update to authenticated
-  using (id <> auth.uid() and store_id = public.current_store_id() and public.has_permission('users.manage'))
-  with check (id <> auth.uid() and store_id = public.current_store_id() and public.has_permission('users.manage'));
 create policy "store visible to members" on public.stores for select to authenticated
   using (id = public.current_store_id());
 create policy "store managed by owners" on public.stores for all to authenticated
-  using (public.has_permission('stores.manage')) with check (public.has_permission('stores.manage'));
+  using (id = public.current_store_id() and public.has_permission('stores.manage'))
+  with check (id = public.current_store_id() and public.has_permission('stores.manage'));
 
-create policy "categories scoped" on public.categories for all to authenticated
-  using (store_id = public.current_store_id() and (public.has_permission('products.read') or public.has_permission('products.manage')))
+create policy "categories read scoped" on public.categories for select to authenticated
+  using (store_id = public.current_store_id() and (public.has_permission('products.read') or public.has_permission('products.manage')));
+create policy "categories insert managed" on public.categories for insert to authenticated
   with check (store_id = public.current_store_id() and public.has_permission('products.manage'));
+create policy "categories update managed" on public.categories for update to authenticated
+  using (store_id = public.current_store_id() and public.has_permission('products.manage'))
+  with check (store_id = public.current_store_id() and public.has_permission('products.manage'));
+create policy "categories delete managed" on public.categories for delete to authenticated
+  using (store_id = public.current_store_id() and public.has_permission('products.manage'));
 create policy "products readable" on public.products for select to authenticated
   using (store_id = public.current_store_id() and public.has_permission('products.read'));
 create policy "products manageable" on public.products for insert to authenticated
@@ -918,12 +1272,24 @@ create policy "supplier operations scoped" on public.suppliers for all to authen
 create policy "purchase orders scoped" on public.purchase_orders for all to authenticated
   using (store_id = public.current_store_id() and public.has_permission('purchasing.manage'))
   with check (store_id = public.current_store_id() and public.has_permission('purchasing.manage'));
-create policy "purchase items scoped" on public.purchase_order_items for all to authenticated
+create policy "purchase items read scoped" on public.purchase_order_items for select to authenticated
+  using (exists (select 1 from public.purchase_orders po where po.id = purchase_order_id and po.store_id = public.current_store_id() and public.has_permission('purchasing.manage')));
+create policy "purchase items insert managed" on public.purchase_order_items for insert to authenticated
+  with check (exists (select 1 from public.purchase_orders po where po.id = purchase_order_id and po.store_id = public.current_store_id() and public.has_permission('purchasing.manage')));
+create policy "purchase items update managed" on public.purchase_order_items for update to authenticated
   using (exists (select 1 from public.purchase_orders po where po.id = purchase_order_id and po.store_id = public.current_store_id() and public.has_permission('purchasing.manage')))
   with check (exists (select 1 from public.purchase_orders po where po.id = purchase_order_id and po.store_id = public.current_store_id() and public.has_permission('purchasing.manage')));
-create policy "customers scoped" on public.customers for all to authenticated
-  using (store_id = public.current_store_id() and public.has_permission('customers.read'))
+create policy "purchase items delete managed" on public.purchase_order_items for delete to authenticated
+  using (exists (select 1 from public.purchase_orders po where po.id = purchase_order_id and po.store_id = public.current_store_id() and public.has_permission('purchasing.manage')));
+create policy "customers read scoped" on public.customers for select to authenticated
+  using (store_id = public.current_store_id() and public.has_permission('customers.read'));
+create policy "customers insert managed" on public.customers for insert to authenticated
   with check (store_id = public.current_store_id() and public.has_permission('customers.manage'));
+create policy "customers update managed" on public.customers for update to authenticated
+  using (store_id = public.current_store_id() and public.has_permission('customers.manage'))
+  with check (store_id = public.current_store_id() and public.has_permission('customers.manage'));
+create policy "customers delete managed" on public.customers for delete to authenticated
+  using (store_id = public.current_store_id() and public.has_permission('customers.manage'));
 
 create policy "sales read scoped" on public.sales for select to authenticated
   using (store_id = public.current_store_id() and (public.has_permission('sales.create') or public.has_permission('finance.read')));
@@ -935,12 +1301,22 @@ create policy "refunds read scoped" on public.refunds for select to authenticate
   using (store_id = public.current_store_id() and public.has_permission('sales.refund'));
 create policy "refund items read scoped" on public.refund_items for select to authenticated
   using (exists (select 1 from public.refunds r where r.id = refund_id and r.store_id = public.current_store_id() and public.has_permission('sales.refund')));
-create policy "expenses scoped" on public.expenses for all to authenticated
-  using (store_id = public.current_store_id() and public.has_permission('finance.read'))
+create policy "expenses read scoped" on public.expenses for select to authenticated
+  using (store_id = public.current_store_id() and public.has_permission('finance.read'));
+create policy "expenses insert managed" on public.expenses for insert to authenticated
   with check (store_id = public.current_store_id() and public.has_permission('finance.manage'));
-create policy "cash sessions scoped" on public.cash_sessions for all to authenticated
-  using (store_id = public.current_store_id() and user_id = auth.uid())
-  with check (store_id = public.current_store_id() and user_id = auth.uid());
+create policy "expenses update managed" on public.expenses for update to authenticated
+  using (store_id = public.current_store_id() and public.has_permission('finance.manage'))
+  with check (store_id = public.current_store_id() and public.has_permission('finance.manage'));
+create policy "expenses delete managed" on public.expenses for delete to authenticated
+  using (store_id = public.current_store_id() and public.has_permission('finance.manage'));
+create policy "cash sessions read own" on public.cash_sessions for select to authenticated
+  using (store_id = public.current_store_id() and user_id = auth.uid() and public.has_permission('cash.manage'));
+create policy "cash sessions insert own" on public.cash_sessions for insert to authenticated
+  with check (store_id = public.current_store_id() and user_id = auth.uid() and public.has_permission('cash.manage'));
+create policy "cash sessions update own" on public.cash_sessions for update to authenticated
+  using (store_id = public.current_store_id() and user_id = auth.uid() and public.has_permission('cash.manage'))
+  with check (store_id = public.current_store_id() and user_id = auth.uid() and public.has_permission('cash.manage'));
 create policy "audit logs read scoped" on public.audit_logs for select to authenticated
   using (store_id = public.current_store_id() and (public.has_permission('reports.read') or public.has_permission('users.manage')));
 create policy "loyalty read scoped" on public.loyalty_transactions for select to authenticated
@@ -969,6 +1345,13 @@ grant execute on function public.get_refundable_items(uuid) to authenticated;
 grant execute on function public.refund_sale(uuid,jsonb,text,text) to authenticated;
 grant execute on function public.adjust_stock(uuid,numeric,text) to authenticated;
 grant execute on function public.save_product(uuid,text,text,text,numeric,numeric,numeric,numeric,boolean) to authenticated;
+grant execute on function public.assign_employee(uuid,text,uuid) to authenticated;
+grant execute on function public.open_cash_session(numeric) to authenticated;
+grant execute on function public.close_cash_session(numeric) to authenticated;
+grant execute on function public.receive_purchase_order(uuid,jsonb) to authenticated;
+grant execute on function public.pay_supplier(uuid,uuid,numeric,text,text) to authenticated;
+grant execute on function public.create_stock_transfer(uuid,jsonb) to authenticated;
+grant execute on function public.receive_stock_transfer(uuid) to authenticated;
 grant select, insert, update, delete on all tables in schema public to authenticated;
 grant usage, select on all sequences in schema public to authenticated;
 revoke insert, update, delete on public.inventory from authenticated;
@@ -980,6 +1363,13 @@ revoke all on function public.get_refundable_items(uuid) from public, anon;
 revoke all on function public.refund_sale(uuid,jsonb,text,text) from public, anon;
 revoke all on function public.adjust_stock(uuid,numeric,text) from public, anon;
 revoke all on function public.save_product(uuid,text,text,text,numeric,numeric,numeric,numeric,boolean) from public, anon;
+revoke all on function public.assign_employee(uuid,text,uuid) from public, anon;
+revoke all on function public.open_cash_session(numeric) from public, anon;
+revoke all on function public.close_cash_session(numeric) from public, anon;
+revoke all on function public.receive_purchase_order(uuid,jsonb) from public, anon;
+revoke all on function public.pay_supplier(uuid,uuid,numeric,text,text) from public, anon;
+revoke all on function public.create_stock_transfer(uuid,jsonb) from public, anon;
+revoke all on function public.receive_stock_transfer(uuid) from public, anon;
 grant execute on function public.current_store_id() to authenticated;
 grant execute on function public.has_permission(text) to authenticated;
 grant execute on function public.create_sale(uuid,text,jsonb,jsonb,uuid,numeric,numeric) to authenticated;
@@ -987,3 +1377,10 @@ grant execute on function public.get_refundable_items(uuid) to authenticated;
 grant execute on function public.refund_sale(uuid,jsonb,text,text) to authenticated;
 grant execute on function public.adjust_stock(uuid,numeric,text) to authenticated;
 grant execute on function public.save_product(uuid,text,text,text,numeric,numeric,numeric,numeric,boolean) to authenticated;
+grant execute on function public.assign_employee(uuid,text,uuid) to authenticated;
+grant execute on function public.open_cash_session(numeric) to authenticated;
+grant execute on function public.close_cash_session(numeric) to authenticated;
+grant execute on function public.receive_purchase_order(uuid,jsonb) to authenticated;
+grant execute on function public.pay_supplier(uuid,uuid,numeric,text,text) to authenticated;
+grant execute on function public.create_stock_transfer(uuid,jsonb) to authenticated;
+grant execute on function public.receive_stock_transfer(uuid) to authenticated;

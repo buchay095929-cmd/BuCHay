@@ -101,6 +101,13 @@ const messages = {
     refundMethod: "Refund method",
     refunded: "Refunded",
     partiallyRefunded: "Partially refunded"
+    ,employees: "Employees"
+    ,purchasing: "Purchasing"
+    ,finance: "Finance"
+    ,addEmployee: "Assign employee"
+    ,userId: "Auth user UUID"
+    ,fullName: "Full name"
+    ,role: "Role"
   },
   my: {
     brand: "BU CHAY MARKT",
@@ -201,6 +208,13 @@ const messages = {
     refundMethod: "ပြန်အမ်းနည်းလမ်း",
     refunded: "ပြန်အမ်းပြီး",
     partiallyRefunded: "တစ်စိတ်တစ်ပိုင်း ပြန်အမ်းပြီး"
+    ,employees: "ဝန်ထမ်းများ"
+    ,purchasing: "ဝယ်ယူမှု"
+    ,finance: "ဘဏ္ဍာ"
+    ,addEmployee: "ဝန်ထမ်းသတ်မှတ်ရန်"
+    ,userId: "Auth အသုံးပြုသူ UUID"
+    ,fullName: "အမည်အပြည့်အစုံ"
+    ,role: "အခန်းကဏ္ဍ"
   },
   zh: {
     brand: "BU CHAY MARKT",
@@ -301,6 +315,13 @@ const messages = {
     refundMethod: "退款方式",
     refunded: "已退款",
     partiallyRefunded: "部分退款"
+    ,employees: "员工"
+    ,purchasing: "采购"
+    ,finance: "财务"
+    ,addEmployee: "分配员工"
+    ,userId: "Auth 用户 UUID"
+    ,fullName: "姓名"
+    ,role: "角色"
   }
 } as const;
 
