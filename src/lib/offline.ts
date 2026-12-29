@@ -1,5 +1,6 @@
 export interface QueuedSale {
   idempotencyKey: string;
+  userId: string;
   storeId: string;
   saleType: "retail" | "wholesale";
   customerId: string | null;

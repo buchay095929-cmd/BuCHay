@@ -7,7 +7,7 @@ import { translate } from "./lib/i18n";
 import type { Language, MessageKey } from "./lib/i18n";
 import { isSupabaseConfigured, supabase } from "./lib/supabase";
 
-type View = "overview" | "pos" | "products" | "inventory" | "sales" | "customers" | "employees" | "purchasing" | "finance" | "settings";
+type View = "overview" | "pos" | "products" | "inventory" | "sales" | "customers" | "employees" | "purchasing" | "finance" | "transfers" | "settings";
 type PaymentMethod = "cash" | "card" | "mobile_money" | "credit";
 interface Product {
   id: string;
@@ -86,6 +86,35 @@ interface RefundLine {
 }
 interface Role { id: string; name: string; description: string }
 interface Employee { id: string; full_name: string; active: boolean; role_id: string | null; store_id: string | null }
+interface Supplier { id: string; name: string; phone: string; balance: number; active: boolean }
+interface PurchaseOrder {
+  id: string;
+  order_number: string;
+  supplier_id: string;
+  supplier_name: string;
+  status: string;
+  total: number;
+  created_at: string;
+}
+interface PurchaseOrderItem {
+  id: string;
+  purchase_order_id: string;
+  product_id: string;
+  quantity_ordered: number;
+  quantity_received: number;
+  unit_cost: number;
+}
+interface Expense { id: string; category: string; description: string; amount: number; created_at: string }
+interface CashSession { id: string; opening_amount: number; opened_at: string }
+interface StockTransfer {
+  id: string;
+  from_store_id: string;
+  to_store_id: string;
+  status: string;
+  created_at: string;
+}
+interface TransferDestination { id: string; name: string; code: string }
+interface PurchaseDraftLine { productId: string; quantity: string; unitCost: string }
 
 const emptyProduct: ProductForm = {
   name: "", sku: "", barcode: "", cost_price: "0", retail_price: "0",
@@ -131,6 +160,21 @@ function App() {
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [roles, setRoles] = useState<Role[]>([]);
   const [employeeForm, setEmployeeForm] = useState<{ userId: string; name: string; roleId: string } | null>(null);
+  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
+  const [purchaseItems, setPurchaseItems] = useState<PurchaseOrderItem[]>([]);
+  const [supplierForm, setSupplierForm] = useState<{ name: string; phone: string } | null>(null);
+  const [purchaseForm, setPurchaseForm] = useState<{ supplierId: string; orderNumber: string; items: PurchaseDraftLine[] } | null>(null);
+  const [receivingOrder, setReceivingOrder] = useState<PurchaseOrder | null>(null);
+  const [receiptQuantities, setReceiptQuantities] = useState<Record<string, { quantity: string; batch: string; expires: string }>>({});
+  const [supplierPayment, setSupplierPayment] = useState<{ supplierId: string; amount: string; method: string } | null>(null);
+  const [expenses, setExpenses] = useState<Expense[]>([]);
+  const [cashSession, setCashSession] = useState<CashSession | null>(null);
+  const [cashAmount, setCashAmount] = useState("");
+  const [expenseForm, setExpenseForm] = useState<{ category: string; description: string; amount: string } | null>(null);
+  const [transfers, setTransfers] = useState<StockTransfer[]>([]);
+  const [transferDestinations, setTransferDestinations] = useState<TransferDestination[]>([]);
+  const [transferForm, setTransferForm] = useState<{ destinationId: string; productId: string; quantity: string } | null>(null);
   const [refundTarget, setRefundTarget] = useState<SaleSummary | null>(null);
   const [refundLines, setRefundLines] = useState<RefundLine[]>([]);
   const [refundReason, setRefundReason] = useState("");
@@ -281,9 +325,54 @@ function App() {
     }
   }, [session]);
 
+  const loadOperations = useCallback(async () => {
+    if (!supabase || !session?.user || !profile?.store_id) return;
+    try {
+      const [supplierResult, orderResult, expenseResult, sessionResult, transferResult, destinationsResult] = await Promise.all([
+        supabase.from("suppliers").select("id, name, phone, balance, active").eq("store_id", profile.store_id).eq("active", true).order("name"),
+        supabase.from("purchase_orders").select("id, order_number, supplier_id, status, total, created_at, suppliers(name)").eq("store_id", profile.store_id).order("created_at", { ascending: false }).limit(50),
+        supabase.from("expenses").select("id, category, description, amount, created_at").eq("store_id", profile.store_id).order("created_at", { ascending: false }).limit(50),
+        supabase.from("cash_sessions").select("id, opening_amount, opened_at").eq("store_id", profile.store_id).eq("user_id", session.user.id).is("closed_at", null).maybeSingle(),
+        supabase.from("stock_transfers").select("id, from_store_id, to_store_id, status, created_at").or(`from_store_id.eq.${profile.store_id},to_store_id.eq.${profile.store_id}`).order("created_at", { ascending: false }).limit(50),
+        permissions.has("inventory.manage")
+          ? supabase.rpc("list_transfer_destinations")
+          : Promise.resolve({ data: [], error: null })
+      ]);
+      for (const result of [supplierResult, orderResult, expenseResult, sessionResult, transferResult, destinationsResult]) {
+        if (result.error && result.error.code !== "42501") throw result.error;
+      }
+      const orders = (orderResult.data ?? []).map((row) => {
+        const supplier = row.suppliers as unknown as { name: string } | null;
+        return { ...row, supplier_name: supplier?.name ?? "" };
+      }) as PurchaseOrder[];
+      setSuppliers((supplierResult.data ?? []) as Supplier[]);
+      setPurchaseOrders(orders);
+      setExpenses((expenseResult.data ?? []) as Expense[]);
+      setCashSession((sessionResult.data ?? null) as CashSession | null);
+      setTransfers((transferResult.data ?? []) as StockTransfer[]);
+      setTransferDestinations((destinationsResult.data ?? []) as TransferDestination[]);
+      if (orders.length > 0) {
+        const { data: itemData, error: itemError } = await supabase
+          .from("purchase_order_items")
+          .select("id, purchase_order_id, product_id, quantity_ordered, quantity_received, unit_cost")
+          .in("purchase_order_id", orders.map((order) => order.id));
+        if (itemError && itemError.code !== "42501") throw itemError;
+        setPurchaseItems((itemData ?? []) as PurchaseOrderItem[]);
+      } else {
+        setPurchaseItems([]);
+      }
+    } catch (operationError) {
+      setError(errorText(operationError));
+    }
+  }, [permissions, profile?.store_id, session]);
+
   useEffect(() => {
     void loadWorkspace();
   }, [loadWorkspace]);
+
+  useEffect(() => {
+    if (view === "purchasing" || view === "finance" || view === "transfers" || view === "inventory") void loadOperations();
+  }, [loadOperations, view]);
 
   const flushQueue = useCallback(async () => {
     if (!supabase || !session?.user || !profile?.store_id || !navigator.onLine) return;
@@ -291,7 +380,7 @@ function App() {
       const queued = await readQueuedSales();
       setQueuedCount(queued.length);
       for (const sale of queued) {
-        if (sale.storeId !== profile.store_id) continue;
+        if (sale.storeId !== profile.store_id || sale.userId !== session.user.id) continue;
         const { error: syncError } = await supabase.rpc("create_sale", {
           p_idempotency_key: sale.idempotencyKey,
           p_sale_type: sale.saleType,
@@ -424,6 +513,7 @@ function App() {
     setError("");
     const queuedSale: QueuedSale = {
       idempotencyKey: crypto.randomUUID(),
+      userId: session.user.id,
       storeId: profile.store_id,
       saleType,
       customerId: customerId || null,
@@ -578,6 +668,204 @@ function App() {
       setEmployeeForm(null);
       setMessage(t("save"));
       await loadWorkspace();
+    }
+    setBusy(false);
+  }
+
+  async function saveSupplier(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !profile?.store_id || !permissions.has("purchasing.manage")) {
+      setError(t("permission"));
+      return;
+    }
+    const form = new FormData(event.currentTarget);
+    setBusy(true);
+    setError("");
+    const { error: saveError } = await supabase.from("suppliers").insert({
+      store_id: profile.store_id,
+      name: String(form.get("name") ?? "").trim(),
+      phone: String(form.get("phone") ?? "").trim(),
+      address: String(form.get("address") ?? "").trim()
+    });
+    if (saveError) setError(saveError.message);
+    else {
+      setSupplierForm(null);
+      setMessage(t("save"));
+      await loadOperations();
+    }
+    setBusy(false);
+  }
+
+  async function savePurchaseOrder(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !purchaseForm) return;
+    const items = purchaseForm.items
+      .filter((item) => item.productId && Number(item.quantity) > 0)
+      .map((item) => ({
+        product_id: item.productId,
+        quantity: Number(item.quantity),
+        unit_cost: Number(item.unitCost)
+      }));
+    if (!purchaseForm.supplierId || !purchaseForm.orderNumber.trim() || items.length === 0) {
+      setError(t("requiredFields"));
+      return;
+    }
+    setBusy(true);
+    setError("");
+    const { error: orderError } = await supabase.rpc("create_purchase_order", {
+      p_supplier_id: purchaseForm.supplierId,
+      p_order_number: purchaseForm.orderNumber.trim(),
+      p_items: items
+    });
+    if (orderError) setError(orderError.message);
+    else {
+      setPurchaseForm(null);
+      setMessage(t("save"));
+      await Promise.all([loadOperations(), loadWorkspace()]);
+    }
+    setBusy(false);
+  }
+
+  async function receivePurchaseOrder(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !receivingOrder) return;
+    const receipts = purchaseItems
+      .filter((item) => item.purchase_order_id === receivingOrder.id)
+      .map((item) => ({
+        purchase_order_item_id: item.id,
+        quantity: Number(receiptQuantities[item.id]?.quantity) || 0,
+        batch_number: receiptQuantities[item.id]?.batch || null,
+        expires_on: receiptQuantities[item.id]?.expires || null
+      }))
+      .filter((item) => item.quantity > 0);
+    if (receipts.length === 0) {
+      setError(t("invalidQuantity"));
+      return;
+    }
+    setBusy(true);
+    setError("");
+    const { error: receiveError } = await supabase.rpc("receive_purchase_order", {
+      p_purchase_order_id: receivingOrder.id,
+      p_receipts: receipts
+    });
+    if (receiveError) setError(receiveError.message);
+    else {
+      setReceivingOrder(null);
+      setReceiptQuantities({});
+      setMessage(t("received"));
+      await Promise.all([loadOperations(), loadWorkspace()]);
+    }
+    setBusy(false);
+  }
+
+  async function paySupplier(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !supplierPayment) return;
+    const form = new FormData(event.currentTarget);
+    const supplierId = supplierPayment.supplierId;
+    setBusy(true);
+    setError("");
+    const { error: payError } = await supabase.rpc("pay_supplier", {
+      p_supplier_id: supplierId,
+      p_purchase_order_id: String(form.get("purchase_order_id") ?? "") || null,
+      p_amount: Number(form.get("amount")),
+      p_method: String(form.get("method")),
+      p_reference: String(form.get("reference") ?? "") || null
+    });
+    if (payError) setError(payError.message);
+    else {
+      setSupplierPayment(null);
+      setMessage(t("paymentSaved"));
+      await loadOperations();
+    }
+    setBusy(false);
+  }
+
+  async function saveExpense(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !profile?.store_id || !permissions.has("finance.manage")) {
+      setError(t("permission"));
+      return;
+    }
+    const form = new FormData(event.currentTarget);
+    const amount = Number(form.get("amount"));
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setError(t("invalidAmount"));
+      return;
+    }
+    setBusy(true);
+    setError("");
+    const { error: expenseError } = await supabase.from("expenses").insert({
+      store_id: profile.store_id,
+      user_id: session?.user.id,
+      category: String(form.get("category") ?? "").trim(),
+      description: String(form.get("description") ?? "").trim(),
+      amount,
+      currency_code: currency,
+      payment_method: String(form.get("payment_method") ?? "cash")
+    });
+    if (expenseError) setError(expenseError.message);
+    else {
+      setExpenseForm(null);
+      setMessage(t("save"));
+      await loadOperations();
+    }
+    setBusy(false);
+  }
+
+  async function cashSessionAction(action: "open" | "close") {
+    if (!supabase) return;
+    const amount = Number(cashAmount);
+    if (!Number.isFinite(amount) || amount < 0) {
+      setError(t("invalidAmount"));
+      return;
+    }
+    setBusy(true);
+    setError("");
+    if (action === "open") {
+      const { error: sessionError } = await supabase.rpc("open_cash_session", { p_opening_amount: amount });
+      if (sessionError) setError(sessionError.message);
+      else setMessage(t("sessionOpened"));
+    } else {
+      const { data, error: sessionError } = await supabase.rpc("close_cash_session", { p_closing_amount: amount });
+      if (sessionError) setError(sessionError.message);
+      else {
+        const result = data as { expected: number; difference: number };
+        setMessage(`${t("sessionClosed")} · ${t("expectedCash")}: ${money(result.expected, currency)} · ${t("difference")}: ${money(result.difference, currency)}`);
+      }
+    }
+    setCashAmount("");
+    await loadOperations();
+    setBusy(false);
+  }
+
+  async function createStockTransfer(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !transferForm) return;
+    setBusy(true);
+    setError("");
+    const { error: transferError } = await supabase.rpc("create_stock_transfer", {
+      p_to_store_id: transferForm.destinationId,
+      p_items: [{ product_id: transferForm.productId, quantity: Number(transferForm.quantity) }]
+    });
+    if (transferError) setError(transferError.message);
+    else {
+      setTransferForm(null);
+      setMessage(t("transferSent"));
+      await Promise.all([loadOperations(), loadWorkspace()]);
+    }
+    setBusy(false);
+  }
+
+  async function receiveStockTransfer(transfer: StockTransfer) {
+    if (!supabase) return;
+    setBusy(true);
+    setError("");
+    const { error: transferError } = await supabase.rpc("receive_stock_transfer", { p_transfer_id: transfer.id });
+    if (transferError) setError(transferError.message);
+    else {
+      setMessage(t("transferReceived"));
+      await Promise.all([loadOperations(), loadWorkspace()]);
     }
     setBusy(false);
   }
@@ -749,7 +1037,11 @@ function App() {
           <NavButton active={view === "inventory"} onClick={() => setView("inventory")} label={t("inventory")} icon="▤" />
           <NavButton active={view === "sales"} onClick={() => setView("sales")} label={t("sales")} icon="↗" />
           <NavButton active={view === "customers"} onClick={() => setView("customers")} label={t("customers")} icon="♙" />
-          <NavButton active={view === "employees"} onClick={() => setView("employees")} label={t("employees")} icon="♟" />
+          {permissions.has("users.manage") && <NavButton active={view === "employees"} onClick={() => setView("employees")} label={t("employees")} icon="♟" />}
+          {permissions.has("purchasing.manage") && <NavButton active={view === "purchasing"} onClick={() => setView("purchasing")} label={t("purchasing")} icon="▣" />}
+          {(permissions.has("finance.read") || permissions.has("finance.manage") || permissions.has("cash.manage")) &&
+            <NavButton active={view === "finance"} onClick={() => setView("finance")} label={t("finance")} icon="$" />}
+          {permissions.has("inventory.manage") && <NavButton active={view === "transfers"} onClick={() => setView("transfers")} label={t("storeTransfers")} icon="⇄" />}
           <NavButton active={view === "settings"} onClick={() => setView("settings")} label={t("settings")} icon="⚙" />
         </nav>
         <div className="sidebar-bottom">
@@ -930,6 +1222,99 @@ function App() {
           </section>
         )}
 
+        {view === "purchasing" && (
+          <div className="operations-stack">
+            <section className="surface">
+              <div className="panel-heading">
+                <div><h2>{t("suppliers")}</h2><p className="muted">{suppliers.length}</p></div>
+                <div className="inline-actions">
+                  {permissions.has("purchasing.manage") && <button className="secondary" onClick={() => setSupplierForm({ name: "", phone: "" })}>{t("addSupplier")}</button>}
+                  {permissions.has("purchasing.manage") && <button className="primary" disabled={suppliers.length === 0 || products.length === 0} onClick={() => setPurchaseForm({
+                    supplierId: suppliers[0]?.id ?? "",
+                    orderNumber: `PO-${new Date().toISOString().slice(0, 10)}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`,
+                    items: [{ productId: products[0]?.id ?? "", quantity: "1", unitCost: String(products[0]?.cost_price ?? 0) }]
+                  })}>{t("newPurchaseOrder")}</button>}
+                </div>
+              </div>
+              <div className="table-scroll"><table><thead><tr><th>{t("supplier")}</th><th>{t("phone")}</th><th>{t("supplierBalance")}</th><th /></tr></thead>
+                <tbody>{suppliers.map((supplier) => <tr key={supplier.id}>
+                  <td><strong>{supplier.name}</strong></td><td>{supplier.phone || "—"}</td><td>{money(Number(supplier.balance), currency)}</td>
+                  <td className="table-actions"><button className="text-button" disabled={Number(supplier.balance) <= 0} onClick={() => setSupplierPayment({ supplierId: supplier.id, amount: String(supplier.balance), method: "bank_transfer" })}>{t("paySupplier")}</button></td>
+                </tr>)}</tbody>
+              </table>{suppliers.length === 0 && <div className="empty-state">{t("noOperations")}</div>}</div>
+            </section>
+            <section className="surface">
+              <div className="panel-heading"><div><h2>{t("purchasing")}</h2><p className="muted">{purchaseOrders.length}</p></div></div>
+              <div className="table-scroll"><table><thead><tr><th>{t("orderNumber")}</th><th>{t("supplier")}</th><th>{t("total")}</th><th>{t("orderStatus")}</th><th>{t("sales")}</th><th /></tr></thead>
+                <tbody>{purchaseOrders.map((order) => {
+                  const lines = purchaseItems.filter((item) => item.purchase_order_id === order.id);
+                  return <tr key={order.id}>
+                    <td><strong>{order.order_number}</strong><small className="table-date">{new Date(order.created_at).toLocaleString()}</small></td>
+                    <td>{order.supplier_name}</td><td>{money(Number(order.total), currency)}</td>
+                    <td><span className="status-pill">{statusLabel(order.status, t)}</span></td>
+                    <td>{lines.map((item) => `${products.find((product) => product.id === item.product_id)?.name ?? item.product_id} · ${item.quantity_received}/${item.quantity_ordered}`).join(", ")}</td>
+                    <td>{["ordered", "partially_received"].includes(order.status) && <button className="secondary compact" onClick={() => {
+                      setReceivingOrder(order);
+                      setReceiptQuantities(Object.fromEntries(lines.map((item) => [item.id, {
+                        quantity: String(Math.max(0, Number(item.quantity_ordered) - Number(item.quantity_received))),
+                        batch: "",
+                        expires: ""
+                      }])));
+                    }}>{t("receive")}</button>}</td>
+                  </tr>;
+                })}</tbody></table>{purchaseOrders.length === 0 && <div className="empty-state">{t("noOperations")}</div>}</div>
+            </section>
+          </div>
+        )}
+
+        {view === "finance" && (
+          <div className="operations-stack">
+            <section className="surface">
+              <div className="panel-heading"><div><h2>{t("cashRegister")}</h2><p className="muted">{cashSession ? `${t("openSession")} · ${new Date(cashSession.opened_at).toLocaleString()}` : t("noOperations")}</p></div></div>
+              <div className="finance-actions">
+                <label>{cashSession ? t("closingCount") : t("openingFloat")}
+                  <input value={cashAmount} onChange={(event) => setCashAmount(event.target.value)} type="number" min="0" step="1" />
+                </label>
+                {cashSession
+                  ? <button className="primary" disabled={busy || !permissions.has("cash.manage")} onClick={() => void cashSessionAction("close")}>{t("closeSession")}</button>
+                  : <button className="primary" disabled={busy || !permissions.has("cash.manage")} onClick={() => void cashSessionAction("open")}>{t("openSession")}</button>}
+              </div>
+            </section>
+            <section className="surface">
+              <div className="panel-heading"><div><h2>{t("expenses")}</h2><p className="muted">{expenses.length}</p></div>
+                {permissions.has("finance.manage") && <button className="primary" onClick={() => setExpenseForm({ category: "", description: "", amount: "" })}>{t("addExpense")}</button>}
+              </div>
+              <div className="table-scroll"><table><thead><tr><th>{t("expenseCategory")}</th><th>{t("description")}</th><th>{t("amount")}</th><th>{t("sales")}</th></tr></thead>
+                <tbody>{expenses.map((expense) => <tr key={expense.id}><td>{expense.category}</td><td>{expense.description}</td><td>{money(Number(expense.amount), currency)}</td><td>{new Date(expense.created_at).toLocaleString()}</td></tr>)}</tbody>
+              </table>{expenses.length === 0 && <div className="empty-state">{t("noOperations")}</div>}</div>
+            </section>
+          </div>
+        )}
+
+        {view === "transfers" && (
+          <section className="surface">
+            <div className="panel-heading"><div><h2>{t("storeTransfers")}</h2><p className="muted">{transfers.length}</p></div>
+              {permissions.has("inventory.manage") && transferDestinations.length > 0 && products.length > 0 &&
+                <button className="primary" onClick={() => setTransferForm({
+                  destinationId: transferDestinations[0].id,
+                  productId: products[0].id,
+                  quantity: "1"
+                })}>{t("newTransfer")}</button>}
+            </div>
+            <div className="table-scroll"><table><thead><tr><th>{t("orderNumber")}</th><th>{t("destinationStore")}</th><th>{t("orderStatus")}</th><th>{t("sales")}</th><th /></tr></thead>
+              <tbody>{transfers.map((transfer) => <tr key={transfer.id}>
+                <td><strong>{transfer.id.slice(0, 8).toUpperCase()}</strong></td>
+                <td>{transfer.from_store_id === profile.store_id
+                  ? transferDestinations.find((store) => store.id === transfer.to_store_id)?.name ?? transfer.to_store_id.slice(0, 8)
+                  : transfer.from_store_id.slice(0, 8)}</td>
+                <td><span className="status-pill">{statusLabel(transfer.status, t)}</span></td>
+                <td>{new Date(transfer.created_at).toLocaleString()}</td>
+                <td>{transfer.to_store_id === profile.store_id && transfer.status === "in_transit" &&
+                  <button className="secondary compact" disabled={busy} onClick={() => void receiveStockTransfer(transfer)}>{t("receiveTransfer")}</button>}</td>
+              </tr>)}</tbody></table>{transfers.length === 0 && <div className="empty-state">{t("noOperations")}</div>}</div>
+          </section>
+        )}
+
         {view === "customers" && (
           <section className="surface">
             <div className="panel-heading">
@@ -1059,6 +1444,145 @@ function App() {
         </div>
       )}
 
+      {supplierForm && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setSupplierForm(null);
+        }}>
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="supplier-dialog-title">
+            <div className="panel-heading"><h2 id="supplier-dialog-title">{t("addSupplier")}</h2><button className="icon-button" onClick={() => setSupplierForm(null)}>×</button></div>
+            <form onSubmit={(event) => void saveSupplier(event)} className="form-stack">
+              <label>{t("name")}<input name="name" required /></label>
+              <label>{t("phone")}<input name="phone" type="tel" /></label>
+              <label>{t("address")}<input name="address" /></label>
+              <div className="modal-actions"><button type="button" className="secondary" onClick={() => setSupplierForm(null)}>{t("cancel")}</button><button className="primary" disabled={busy}>{t("save")}</button></div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {purchaseForm && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setPurchaseForm(null);
+        }}>
+          <div className="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="purchase-dialog-title">
+            <div className="panel-heading"><h2 id="purchase-dialog-title">{t("newPurchaseOrder")}</h2><button className="icon-button" onClick={() => setPurchaseForm(null)}>×</button></div>
+            <form onSubmit={(event) => void savePurchaseOrder(event)} className="form-stack">
+              <div className="form-columns">
+                <label>{t("supplier")}<select value={purchaseForm.supplierId} onChange={(event) => setPurchaseForm((current) => current ? { ...current, supplierId: event.target.value } : current)} required>
+                  {suppliers.map((supplier) => <option value={supplier.id} key={supplier.id}>{supplier.name}</option>)}
+                </select></label>
+                <label>{t("orderNumber")}<input value={purchaseForm.orderNumber} onChange={(event) => setPurchaseForm((current) => current ? { ...current, orderNumber: event.target.value } : current)} required /></label>
+              </div>
+              {purchaseForm.items.map((item, index) => <div className="purchase-draft-row" key={index}>
+                <label>{t("products")}<select value={item.productId} onChange={(event) => setPurchaseForm((current) => current ? {
+                  ...current,
+                  items: current.items.map((line, lineIndex) => lineIndex === index
+                    ? { ...line, productId: event.target.value, unitCost: String(products.find((product) => product.id === event.target.value)?.cost_price ?? 0) }
+                    : line)
+                } : current)}>
+                  {products.map((product) => <option value={product.id} key={product.id}>{product.name} · {product.sku}</option>)}
+                </select></label>
+                <label>{t("quantity")}<input type="number" min="0.001" step="0.001" value={item.quantity} onChange={(event) => setPurchaseForm((current) => current ? {
+                  ...current, items: current.items.map((line, lineIndex) => lineIndex === index ? { ...line, quantity: event.target.value } : line)
+                } : current)} required /></label>
+                <label>{t("cost")}<input type="number" min="0" step="0.01" value={item.unitCost} onChange={(event) => setPurchaseForm((current) => current ? {
+                  ...current, items: current.items.map((line, lineIndex) => lineIndex === index ? { ...line, unitCost: event.target.value } : line)
+                } : current)} required /></label>
+                {purchaseForm.items.length > 1 && <button type="button" className="icon-button danger-text" aria-label={t("removeLine")} onClick={() => setPurchaseForm((current) => current ? {
+                  ...current, items: current.items.filter((_, lineIndex) => lineIndex !== index)
+                } : current)}>×</button>}
+              </div>)}
+              <button type="button" className="text-button" onClick={() => setPurchaseForm((current) => current ? {
+                ...current,
+                items: [...current.items, { productId: products[0]?.id ?? "", quantity: "1", unitCost: String(products[0]?.cost_price ?? 0) }]
+              } : current)}>＋ {t("addLine")}</button>
+              <div className="modal-actions"><button type="button" className="secondary" onClick={() => setPurchaseForm(null)}>{t("cancel")}</button><button className="primary" disabled={busy || products.length === 0 || suppliers.length === 0}>{busy ? t("working") : t("createOrder")}</button></div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {receivingOrder && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setReceivingOrder(null);
+        }}>
+          <div className="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="receive-dialog-title">
+            <div className="panel-heading"><div><h2 id="receive-dialog-title">{t("receive")} · {receivingOrder.order_number}</h2><p className="muted">{receivingOrder.supplier_name}</p></div><button className="icon-button" onClick={() => setReceivingOrder(null)}>×</button></div>
+            <form onSubmit={(event) => void receivePurchaseOrder(event)} className="form-stack">
+              {purchaseItems.filter((item) => item.purchase_order_id === receivingOrder.id).map((item) => (
+                <div className="receive-draft-row" key={item.id}>
+                  <strong>{products.find((product) => product.id === item.product_id)?.name ?? item.product_id}<small className="table-date">{item.quantity_received}/{item.quantity_ordered} {t("received")}</small></strong>
+                  <label>{t("receiveQuantity")}<input type="number" min="0" max={Number(item.quantity_ordered) - Number(item.quantity_received)} step="0.001" value={receiptQuantities[item.id]?.quantity ?? "0"} onChange={(event) => setReceiptQuantities((current) => ({
+                    ...current, [item.id]: { ...(current[item.id] ?? { quantity: "0", batch: "", expires: "" }), quantity: event.target.value }
+                  }))} /></label>
+                  <label>{t("batchNumber")}<input value={receiptQuantities[item.id]?.batch ?? ""} onChange={(event) => setReceiptQuantities((current) => ({
+                    ...current, [item.id]: { ...(current[item.id] ?? { quantity: "0", batch: "", expires: "" }), batch: event.target.value }
+                  }))} /></label>
+                  <label>{t("expiryDate")}<input type="date" value={receiptQuantities[item.id]?.expires ?? ""} onChange={(event) => setReceiptQuantities((current) => ({
+                    ...current, [item.id]: { ...(current[item.id] ?? { quantity: "0", batch: "", expires: "" }), expires: event.target.value }
+                  }))} /></label>
+                </div>
+              ))}
+              <div className="modal-actions"><button type="button" className="secondary" onClick={() => setReceivingOrder(null)}>{t("cancel")}</button><button className="primary" disabled={busy}>{busy ? t("working") : t("receive")}</button></div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {supplierPayment && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setSupplierPayment(null);
+        }}>
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="supplier-payment-title">
+            <div className="panel-heading"><h2 id="supplier-payment-title">{t("paySupplier")} · {suppliers.find((supplier) => supplier.id === supplierPayment.supplierId)?.name}</h2><button className="icon-button" onClick={() => setSupplierPayment(null)}>×</button></div>
+            <form onSubmit={(event) => void paySupplier(event)} className="form-stack">
+              <label>{t("amount")}<input name="amount" type="number" min="0.01" max={suppliers.find((supplier) => supplier.id === supplierPayment.supplierId)?.balance} step="0.01" defaultValue={supplierPayment.amount} required /></label>
+              <label>{t("method")}<select name="method" defaultValue={supplierPayment.method}><option value="cash">{t("cash")}</option><option value="card">{t("card")}</option><option value="mobile_money">{t("mobileMoney")}</option><option value="bank_transfer">{t("bankTransfer")}</option></select></label>
+              <label>{t("orderNumber")}<select name="purchase_order_id" defaultValue=""><option value="">—</option>{purchaseOrders.filter((order) => order.supplier_id === supplierPayment.supplierId).map((order) => <option key={order.id} value={order.id}>{order.order_number}</option>)}</select></label>
+              <label>{t("reference")}<input name="reference" /></label>
+              <div className="modal-actions"><button type="button" className="secondary" onClick={() => setSupplierPayment(null)}>{t("cancel")}</button><button className="primary" disabled={busy}>{busy ? t("working") : t("save")}</button></div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {expenseForm && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setExpenseForm(null);
+        }}>
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="expense-dialog-title">
+            <div className="panel-heading"><h2 id="expense-dialog-title">{t("addExpense")}</h2><button className="icon-button" onClick={() => setExpenseForm(null)}>×</button></div>
+            <form onSubmit={(event) => void saveExpense(event)} className="form-stack">
+              <label>{t("expenseCategory")}<input name="category" required /></label>
+              <label>{t("description")}<input name="description" required /></label>
+              <label>{t("amount")}<input name="amount" type="number" min="0.01" step="0.01" required /></label>
+              <label>{t("expensePaymentMethod")}<select name="payment_method"><option value="cash">{t("cash")}</option><option value="card">{t("card")}</option><option value="mobile_money">{t("mobileMoney")}</option><option value="bank_transfer">{t("bankTransfer")}</option></select></label>
+              <div className="modal-actions"><button type="button" className="secondary" onClick={() => setExpenseForm(null)}>{t("cancel")}</button><button className="primary" disabled={busy}>{busy ? t("working") : t("save")}</button></div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {transferForm && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setTransferForm(null);
+        }}>
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="transfer-dialog-title">
+            <div className="panel-heading"><h2 id="transfer-dialog-title">{t("newTransfer")}</h2><button className="icon-button" onClick={() => setTransferForm(null)}>×</button></div>
+            <form onSubmit={(event) => void createStockTransfer(event)} className="form-stack">
+              <label>{t("destinationStore")}<select value={transferForm.destinationId} onChange={(event) => setTransferForm((current) => current ? { ...current, destinationId: event.target.value } : current)} required>
+                {transferDestinations.map((destination) => <option key={destination.id} value={destination.id}>{destination.name} · {destination.code}</option>)}
+              </select></label>
+              <label>{t("products")}<select value={transferForm.productId} onChange={(event) => setTransferForm((current) => current ? { ...current, productId: event.target.value } : current)} required>
+                {products.map((product) => <option key={product.id} value={product.id}>{product.name} · {t("stock")}: {product.quantity}</option>)}
+              </select></label>
+              <label>{t("quantity")}<input type="number" min="0.001" max={products.find((product) => product.id === transferForm.productId)?.quantity ?? 0} step="0.001" value={transferForm.quantity} onChange={(event) => setTransferForm((current) => current ? { ...current, quantity: event.target.value } : current)} required /></label>
+              <div className="modal-actions"><button type="button" className="secondary" onClick={() => setTransferForm(null)}>{t("cancel")}</button><button className="primary" disabled={busy || !transferDestinations.length}>{busy ? t("working") : t("newTransfer")}</button></div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {refundTarget && (
         <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
           if (event.target === event.currentTarget) setRefundTarget(null);
@@ -1146,6 +1670,17 @@ function NavButton({ active, onClick, label, icon }: { active: boolean; onClick:
 
 function MetricCard({ title, value, note }: { title: string; value: string; note: string }) {
   return <section className="metric-card"><p>{title}</p><strong>{value}</strong><small>{note}</small></section>;
+}
+
+function statusLabel(status: string, t: (key: MessageKey) => string): string {
+  const key: Partial<Record<string, MessageKey>> = {
+    ordered: "ordered",
+    partially_received: "partiallyReceived",
+    received: "received",
+    in_transit: "inTransit"
+  };
+  const translationKey = key[status];
+  return translationKey ? t(translationKey) : status;
 }
 
 function SalesTable({ sales, currency, t, canRefund = false, onRefund }: {

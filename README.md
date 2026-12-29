@@ -17,9 +17,13 @@ Mobile-first supermarket POS and management application built with React, Vite, 
 | Offline product cache and queued checkout sync | Implemented with IndexedDB; orders remain explicitly pending until server sync succeeds |
 | PWA install metadata and offline app shell | Implemented; production hosting must use HTTPS |
 | Inventory adjustment, low-stock display | Implemented with an audited SQL RPC |
-| Purchasing, supplier payments, customer loyalty, cash closing, expenses, employee administration, multi-store transfers, analytics | Database foundation only; application workflows are not complete |
+| Suppliers, purchase orders, batch/expiry receiving and supplier payments | Implemented in application and permission-checked SQL RPCs; requires project-level tests |
+| Cash opening/closing and expenses | Implemented; cash closing counts only cash expenses, cash supplier payments, refunds and sales for the current employee |
+| Inter-store stock transfers | Send and receive workflows implemented; destination products are matched by SKU |
+| Employee role assignment | Implemented with store checks; owner-level roles cannot be assigned from the employee screen |
+| Customer loyalty accrual, customer credit settlement and analytics | Not implemented |
 
-This is not yet a production-ready supermarket system. No module is marked complete solely because its tables exist. In particular, refunds, receiving purchase orders, cash-session closeout, customer credit settlement, employee administration, multi-store operations, backup/restore, printer hardware, and production offline conflict resolution still require implementation and tests.
+This is not yet a production-ready supermarket system. No module is marked complete solely because its tables exist. Refunds, purchasing, cash-session closeout, employee administration and multi-store transfers still require testing against a configured Supabase project. Customer credit settlement, loyalty workflows, backup/restore, printer hardware and production offline conflict resolution still require implementation.
 
 ## Requirements
 
@@ -55,7 +59,7 @@ The app intentionally shows setup instructions instead of demo data when Supabas
 ## Supabase setup
 
 1. Create a Supabase project and enable the email/password sign-in provider.
-2. Open the SQL Editor and run [`supabase/migrations/202612280001_initial.sql`](supabase/migrations/202612280001_initial.sql).
+2. Open the SQL Editor and run each SQL migration in filename order from `supabase/migrations`.
 3. Create an initial Auth user in the Supabase dashboard. Copy that user's Auth UUID.
 4. In the SQL Editor, replace the example UUID and store information in this bootstrap script, then run it:
 
@@ -86,7 +90,7 @@ end
 $$;
 ```
 
-5. Add staff through Supabase Auth and assign their `public.users.role_id` and `store_id` using an administrator-controlled workflow. Do not expose administrator/service credentials in the client.
+5. Add staff accounts through Supabase Auth, then assign each employee's first store and role through an administrator-controlled workflow. Existing employees can be assigned a permitted role from the Employees screen. Do not expose administrator/service credentials in the client.
 6. Add products with the Products screen. Stock changes are written through the Inventory screen and its permission-checked RPC.
 
 RLS is enabled on application tables. The migration seeds roles and permissions, but account provisioning, password recovery policy, backups, and your Supabase project's production security settings still need review.
